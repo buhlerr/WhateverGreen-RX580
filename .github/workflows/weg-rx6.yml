@@ -1,12 +1,8 @@
 name: WEG RX6 trace
-on:
-  workflow_dispatch:
-  push:
-    paths: ['.github/workflows/weg-rx6.yml']
+on: workflow_dispatch
 permissions: {}
 jobs:
   build:
-    if: github.event_name == 'workflow_dispatch' || github.event.head_commit.message == 'Fix lipo argument order and verify RX6TRACE build'
     runs-on: macos-15
     timeout-minutes: 25
     steps:
