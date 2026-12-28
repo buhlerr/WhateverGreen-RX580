@@ -1,0 +1,141 @@
+name: WEG RX6 trace
+on: workflow_dispatch
+permissions: {}
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 25
+    steps:
+      - id: compile
+        shell: bash
+        run: |
+          #!/bin/bash
+          # WEG RX6TRACE — construção isolada. Não instala kexts ou escreve em volumes EFI.
+          set -eo pipefail
+          export PATH=/usr/bin:/bin:/usr/sbin:/sbin
+          fail(){ echo "$*" >&2; exit 1; }
+          [[ "$(uname -s)" == Darwin ]] || fail 'Use macOS com Xcode.'
+          mode=${1:-trace}
+          if [[ "$mode" == log ]]; then
+           /usr/bin/log show --last 30m --info --style compact --predicate 'process == "kernel" AND eventMessage CONTAINS "RX6TRACE"' | tail -20
+           osascript -l JavaScript -e 'ObjC.import("Metal"); $.MTLCopyAllDevices().count'
+           exit
+          fi
+          [[ "$mode" == trace || "$mode" == fix ]] || fail 'Modos aceitos: trace, fix, log.'
+          if [[ -z "${DEVELOPER_DIR:-}" && -d /Applications/Xcode.app/Contents/Developer ]]; then
+           export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
+          fi
+          xcodebuild -version || fail 'Falta Xcode completo configurado. Use a alternativa GitHub Actions.'
+          wd=$(mktemp -d "$HOME/WEG-RX6.XXXXXXXX")
+          echo "Pasta local: $wd"
+          cd "$wd"
+          getsrc(){
+           local url="https://codeload.github.com/acidanthera/$1/zip/$2"
+           echo "Baixando $1 $2"
+           curl --proto '=https' --proto-redir '=https' -fsSL --retry 2 "$url" -o "$1.zip"
+           ditto -x -k "$1.zip" .
+           mv "$1-$2" "$1"
+          }
+          getsrc WhateverGreen 17a78749cde13c9fbb4151a6b217266f8c14a478
+          getsrc Lilu 05001c3997eb2d7f342ebf006068702732710e37
+          getsrc MacKernelSDK 3f750085caa17ec3a7880f11c11bf4f48cd6a164
+          ditto MacKernelSDK WhateverGreen/MacKernelSDK
+          ditto MacKernelSDK Lilu/MacKernelSDK
+          cat > rx.patch <<'PATCH'
+          --- a/WhateverGreen/kern_weg.cpp
+          +++ b/WhateverGreen/kern_weg.cpp
+          @@ -475,6 +475,27 @@
+           	}
+           }
+           
+          +// WEG RX580 experiment: observe only the matched 1002:6FDF -> 67DF GPU.
+          +// This pointer is an identity token only, never dereferenced here.
+          +static IORegistryEntry *rxTarget = nullptr;
+          +static constexpr bool rxFixOffset2 = false;
+          +
+          +static uint32_t rxObserve(IORegistryEntry *service, unsigned width, unsigned off, uint32_t before, uint32_t stock) {
+          +    if (!service || service != __atomic_load_n(&rxTarget, __ATOMIC_RELAXED))
+          +        return stock;
+          +    auto out = stock;
+          +    if (rxFixOffset2 && width == 32 && off == 2 && (before & 0xffffU) == 0x6fdfU)
+          +        out = (before & 0xffff0000U) | 0x67dfU;
+          +    // Log one sample per read type and raw ID category, to bound kernel logging.
+          +    const auto id = (off == 0 ? before >> 16 : before) & 0xffffU;
+          +    const unsigned slot = (width == 16 ? 0U : off == 0 ? 3U : 6U) +
+          +        (id == 0x6fdfU ? 0U : id == 0x67dfU ? 1U : 2U);
+          +    static unsigned seen = 0;
+          +    if ((__atomic_fetch_or(&seen, 1U << slot, __ATOMIC_RELAXED) & (1U << slot)) == 0)
+          +        SYSLOG("weg", "RX6TRACE bits=%u off=%u raw=%08x stock=%08x out=%08x", width, off, before, stock, out);
+          +    return out;
+          +}
+          +
+           void WEG::processExternalProperties(IORegistryEntry *device, DeviceInfo *info, uint32_t vendor) {
+           	auto name = device->getName();
+           
+          @@ -522,7 +543,11 @@
+           		if (WIOKit::getOSDataValue(device, "device-id", acpiDevice)) {
+           			DBGLOG("weg", "found AMD GPU with device-id 0x%04X actual 0x%04X", acpiDevice, realDevice);
+           			if (acpiDevice != realDevice) {
+          -				hasGfxSpoof = true;
+          +				if (realDevice == 0x6fdfU && acpiDevice == 0x67dfU) {
+          +                    __atomic_store_n(&rxTarget, static_cast<IORegistryEntry *>(device), __ATOMIC_RELAXED);
+          +                    SYSLOG("weg", "RX6TRACE target=6fdf requested=67df fix=%u", rxFixOffset2 ? 1U : 0U);
+          +                }
+          +                hasGfxSpoof = true;
+           				KernelPatcher::routeVirtual(device, WIOKit::PCIConfigOffset::ConfigRead16, wrapConfigRead16, &orgConfigRead16);
+           				KernelPatcher::routeVirtual(device, WIOKit::PCIConfigOffset::ConfigRead32, wrapConfigRead32, &orgConfigRead32);
+           			}
+          @@ -749,7 +774,7 @@
+           			uint32_t device;
+           			if (WIOKit::getOSDataValue(service, "device-id", device) && device != result) {
+           				DBGLOG("weg", "configRead16 %s reported 0x%04x instead of 0x%04x", name, device, result);
+          -				return device;
+          +				return static_cast<uint16_t>(rxObserve(service, 16, offset, result, device));
+           			}
+           		}
+           	}
+          @@ -771,7 +796,7 @@
+           			if (WIOKit::getOSDataValue(service, "device-id", device) && device != (result & 0xFFFF)) {
+           				device = (result & 0xFFFF) | (device << 16);
+           				DBGLOG("weg", "configRead32 %s reported 0x%08x instead of 0x%08x", name, device, result);
+          -				return device;
+          +				return static_cast<uint32_t>(rxObserve(service, 32, offset, result, device));
+           			}
+           		}
+           	}
+          PATCH
+          check(){ [[ $(shasum -a 256 "$1" | awk '{print $1}') == "$2" ]] || fail 'Fonte inesperada.'; }
+          cd WhateverGreen
+          file=WhateverGreen/kern_weg.cpp
+          check "$file" 43654456d79d0416746d2a6ad563431df8127d7e62cd48a65bfc883082dff5b4
+          git apply --no-index --whitespace=nowarn ../rx.patch
+          check "$file" 25916b78c616176dec494daaa8ec2b3443af398ea32fbf2aeee53dae62f322d4
+          if [[ "$mode" == fix ]]; then
+           sed -i '' 's/rxFixOffset2 = false/rxFixOffset2 = true/' "$file"
+           check "$file" efab90394d3e845dfc5b1c1cbbcb5466767f288d215323c300d23e233e978044
+          fi
+          build(){
+           echo "Compilando $1"
+           xcodebuild -project "$1.xcodeproj" -configuration "$2" -jobs 1 SYMROOT="$PWD/build" OBJROOT="$PWD/build/obj" ONLY_ACTIVE_ARCH=NO ENABLE_USER_SCRIPT_SANDBOXING=NO CODE_SIGNING_ALLOWED=NO "${@:3}" > "$wd/$1.log" 2>&1 || { grep -m 8 "error:" "$wd/$1.log" || true; tail -15 "$wd/$1.log"; fail "Erro em $wd/$1.log"; }
+          }
+          cd ../Lilu
+          build Lilu Debug -arch x86_64
+          ditto build/Debug/Lilu.kext ../WhateverGreen/Lilu.kext
+          cd ../WhateverGreen
+          build WhateverGreen Release
+          cd build/Release
+          bin=WhateverGreen.kext/Contents/MacOS/WhateverGreen
+          lipo -verify_arch x86_64 "$bin"
+          plutil -lint WhateverGreen.kext/Contents/Info.plist
+          LC_ALL=C grep -a -q RX6TRACE "$bin" || fail 'Marcador ausente'
+          out="$wd/WEG-$mode.zip"
+          ditto -c -k --keepParent WhateverGreen.kext "$out"
+          shasum -a 256 "$out"
+          if [[ -n "${GITHUB_OUTPUT:-}" ]]; then echo "zip=$out" >> "$GITHUB_OUTPUT"; fi
+          echo "Compilado em $out. Nenhuma EFI foi alterada."
+      - uses: actions/upload-artifact@v4
+        with:
+          name: WEG-trace
+          path: ${{ steps.compile.outputs.zip }}
+          if-no-files-found: error
+          retention-days: 3
