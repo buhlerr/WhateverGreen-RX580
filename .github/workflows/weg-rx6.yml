@@ -109,10 +109,10 @@ jobs:
           file=WhateverGreen/kern_weg.cpp
           check "$file" 43654456d79d0416746d2a6ad563431df8127d7e62cd48a65bfc883082dff5b4
           git apply --no-index --whitespace=nowarn ../rx.patch
-          check "$file" 25916b78c616176dec494daaa8ec2b3443af398ea32fbf2aeee53dae62f322d4
+          check "$file" c1f734a7665aeb92a644f1c0185ede44fb9f9ec70abcce6b1d6c744dc6e634fc
           if [[ "$mode" == fix ]]; then
            sed -i '' 's/rxFixOffset2 = false/rxFixOffset2 = true/' "$file"
-           check "$file" efab90394d3e845dfc5b1c1cbbcb5466767f288d215323c300d23e233e978044
+           check "$file" c9de6e04ad1ed2cd482d68ced3ee91177bc1cc2cbbd704a18182e5b589a0875d
           fi
           build(){
            echo "Compilando $1"
